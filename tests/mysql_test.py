@@ -96,6 +96,13 @@ def test_int(cursor: pyodbc.Cursor):
     _test_scalar(cursor, 'int', [None, -1, 0, 1, 12345678])
 
 
+def test_int_unsigned(cursor: pyodbc.Cursor):
+    # The driver reports these as unsigned SQL_INTEGER columns, so values above 0x7FFFFFFF
+    # must not be converted as signed.
+    _test_scalar(cursor, 'int unsigned', [None, 0, 1, 0x7FFFFFFF, 0x80000000, 0xC0A80101,
+                                          0xFFFFFFFF])
+
+
 def test_bigint(cursor: pyodbc.Cursor):
     _test_scalar(cursor, 'bigint', [None, -1, 0, 1, 0x123456789, 0x7FFFFFFF, 0xFFFFFFFF,
                                     0x123456789])
@@ -121,8 +128,8 @@ def test_decimal(cursor: pyodbc.Cursor):
         ('-10.0010', '19,4')
     ]
 
-    for mode in (True, False):
-        cursor.connection.fetch_decimal_as_string = mode
+    for mode in ('binary', 'text', 'locale'):
+        cursor.connection.decimal_mode = mode
         for value, prec in tests:
             value = Decimal(value)
             cursor.execute("drop table if exists t1")

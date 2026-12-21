@@ -12,11 +12,28 @@
 #ifndef CONNECTION_H
 #define CONNECTION_H
 
+struct BcpState;
+
 struct Cursor;
 
 extern PyTypeObject ConnectionType;
 
 struct TextEnc;
+
+// Connection.decimal_mode: how DECIMAL and NUMERIC columns are read.
+enum
+{
+    // Into a SQL_NUMERIC_STRUCT, falling back to text for drivers that can't.
+    DECIMAL_MODE_BINARY,
+
+    // As text with no grouping separators: a sign, digits, and at most one decimal point,
+    // which can be '.' or ',', or NaN or [-]Infinity.  Anything else raises.
+    DECIMAL_MODE_TEXT,
+
+    // As text cleaned with the decimal separator from setDecimalSeparator, the behavior from
+    // before 5.4.  Grouping separators and currency symbols are removed.
+    DECIMAL_MODE_LOCALE,
+};
 
 struct Connection
 {
@@ -32,6 +49,9 @@ struct Connection
     char odbc_major;
     char odbc_minor;
 
+    // SQL Server bulk copy (BCP) state, allocated the first time BCP is used (see bcpsession.h).
+    BcpState* bcp;
+
     // The escape character from SQLGetInfo.  This is not initialized until requested, so this may be zero!
     PyObject* searchescape;
 
@@ -39,8 +59,8 @@ struct Connection
     // to insert NULLs into binary columns.
     bool supports_describeparam;
 
-    // Set to true if the driver doesn't handle SQL_NUMERIC_STRUCT properly.
-    bool fetch_decimal_as_string;
+    // How DECIMAL and NUMERIC columns are read: one of the DECIMAL_MODE_ values.
+    int decimal_mode;
 
     // The column size of datetime columns, obtained from SQLGetInfo(), used to determine the datetime precision.
     int datetime_precision;
@@ -108,7 +128,36 @@ struct Connection
     // Unfortunately each lookup requires creating a Python object.  To bypass this when output
     // converters are not used, we keep this pointer null until the first converter is added,
     // which is fast to check.
+
+    PyThread_type_lock handle_lock;
+    // Held while this connection's handle, or a statement handle of one of its cursors, is
+    // freed, and while Cursor.cancel calls SQLCancel.  cancel() is called from another thread
+    // than the one using the cursor, and this stops it from using a handle that is being freed.
+    //
+    // Only ODBC calls are made while it is held, never Python code, and the GIL is released
+    // before waiting for it.  So a thread holding it never waits for anything that waits for
+    // it, and it cannot deadlock.  It is null only if Connection_New failed.
 };
+
+inline void AcquireHandleLock(Connection* cnxn)
+{
+    // Call with the GIL held.  If another thread has the lock, the GIL is released while
+    // waiting for it, so anything read before this call must be checked again after it.
+    if (!cnxn->handle_lock)
+        return;
+    if (!PyThread_acquire_lock(cnxn->handle_lock, NOWAIT_LOCK))
+    {
+        Py_BEGIN_ALLOW_THREADS
+        PyThread_acquire_lock(cnxn->handle_lock, WAIT_LOCK);
+        Py_END_ALLOW_THREADS
+    }
+}
+
+inline void ReleaseHandleLock(Connection* cnxn)
+{
+    if (cnxn->handle_lock)
+        PyThread_release_lock(cnxn->handle_lock);
+}
 
 #define Connection_Check(op) PyObject_TypeCheck(op, &ConnectionType)
 #define Connection_CheckExact(op) (Py_TYPE(op) == &ConnectionType)
